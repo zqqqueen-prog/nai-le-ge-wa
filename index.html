@@ -205,6 +205,13 @@ dialog{border:0;padding:0;border-radius:34px;max-width:min(calc(100vw - 36px),38
     }
     return copy;
   }
+  function drawReward(frogs,owned,rng=Math.random) {
+    if (!frogs.length) return null;
+    const collected=new Set(owned);
+    const unowned=frogs.filter(f=>!collected.has(f.id));
+    const pool=unowned.length?unowned:frogs;
+    return {id:pool[Math.floor(rng()*pool.length)].id,fresh:unowned.length>0};
+  }
   function overlaps(a, b) {
     return Math.abs(a.x - b.x) < 0.999 && Math.abs(a.y - b.y) < 0.999;
   }
@@ -214,8 +221,16 @@ dialog{border:0;padding:0;border-radius:34px;max-width:min(calc(100vw - 36px),38
   function available(game) {
     return game.tiles.filter(tile => tile.loc === "board" && !covered(game.tiles, tile)).map(tile => tile.id);
   }
+  const toolLimit=2;
+  const toolKeys=["move","undo","shuffle"];
+  function toolRemaining(game,key) {
+    if (!toolKeys.includes(key)) return 0;
+    // Older saves use false/true for zero/one use.
+    const used=Number(game.used?.[key] ?? 0);
+    return Number.isInteger(used) && used>=0 ? Math.max(0,toolLimit-used) : 0;
+  }
   function canShuffle(game) {
-    if (game.status !== "playing" || game.used.shuffle !== false) return false;
+    if (game.status !== "playing" || !toolRemaining(game,"shuffle")) return false;
     const first = game.tiles.find(tile => tile.loc === "board");
     return Boolean(first && game.tiles.some(tile => tile.loc === "board" && tile.type !== first.type));
   }
@@ -491,7 +506,7 @@ dialog{border:0;padding:0;border-radius:34px;max-width:min(calc(100vw - 36px),38
       solution.push(tile.id);
       remaining.splice(remaining.indexOf(tile),1);
     }
-    return {layoutVersion:LAYOUT_VERSION,openingProfile,level,seed,types,tiles,solution,tray:[],reserve:[],used:{move:false,undo:false,shuffle:false},last:null,status:"playing",reward:null,cleared:0};
+    return {layoutVersion:LAYOUT_VERSION,openingProfile,level,seed,types,tiles,solution,tray:[],reserve:[],used:{move:0,undo:0,shuffle:0},last:null,previousPick:null,status:"playing",reward:null,cleared:0};
   }
   function insertion(game, type) {
     for (let i = game.tray.length - 1; i >= 0; i--)
@@ -515,13 +530,15 @@ dialog{border:0;padding:0;border-radius:34px;max-width:min(calc(100vw - 36px),38
       game.tray = game.tray.filter(other => !match.includes(other));
       game.cleared += match.length;
     }
+    game.previousPick = toolRemaining(game,"undo")>1 ? game.last : null;
     game.last = previous;
     if (game.cleared === game.tiles.length) game.status = "won";
     else if (game.tray.length >= 7) game.status = "lost";
     return {slot, assembled, match};
   }
   function tool(game, key) {
-    if (game.used[key] !== false || game.status === "won") return false;
+    const remaining=toolRemaining(game,key);
+    if (!remaining || game.status === "won") return false;
     if (key === "undo") {
       const last = game.last;
       if (!last) return false;
@@ -533,12 +550,14 @@ dialog{border:0;padding:0;border-radius:34px;max-width:min(calc(100vw - 36px),38
       game.tiles[last.id].loc = last.loc;
     } else if (key === "move") {
       if (game.tray.length < 3) return false;
-      game.reserve = game.tray.splice(0,3);
-      for (const id of game.reserve) game.tiles[id].loc = "reserve";
+      const moved=game.tray.splice(0,3);
+      game.reserve.push(...moved);
+      for (const id of moved) game.tiles[id].loc = "reserve";
     } else if (key === "shuffle") {
       if (!canShuffle(game)) return false;
       const board = game.tiles.filter(tile => tile.loc === "board");
-      const rng = random(game.seed + ":shuffle:" + game.cleared + ":" + game.tray.join(","));
+      const turn=toolLimit-remaining;
+      const rng = random(game.seed + ":shuffle:" + game.cleared + ":" + game.tray.join(",") + (turn?":turn"+turn:""));
       const values = shuffled(board.map(tile => tile.type), rng);
       const exposed = [], hidden = [];
       board.forEach((tile, i) => {
@@ -556,12 +575,14 @@ dialog{border:0;padding:0;border-radius:34px;max-width:min(calc(100vw - 36px),38
       }
       board.forEach((tile, i) => { tile.type = values[i]; });
     } else return false;
-    game.used[key] = true;
-    game.last = null;
+    if (!game.used) game.used={};
+    game.used[key] = toolLimit-remaining+1;
+    game.last = key==="undo" && remaining>1 ? game.previousPick || null : null;
+    game.previousPick = null;
     game.status = "playing";
     return true;
   }
-  return {LAYOUT_VERSION,openingForAttempt,hash,random,shuffled,covered,available,canShuffle,build,pick,tool};
+  return {LAYOUT_VERSION,openingForAttempt,hash,random,shuffled,drawReward,covered,available,toolRemaining,canShuffle,build,pick,tool};
 });
 </script><script>(function installFrogMedia() {
   function binary(url) {
@@ -777,7 +798,7 @@ dialog{border:0;padding:0;border-radius:34px;max-width:min(calc(100vw - 36px),38
     const daily = mode === "daily", next = daily ? 3 : profile.highest;
     const newBoard=!g || restart || (daily && g.day !== localDay()) || (g.status==="won" && g.reward?.presented!==false);
     if (!newBoard && (g.layoutVersion || 0)<E.LAYOUT_VERSION && g.status==="playing" && !g.last &&
-      !g.cleared && !g.tray.length && !g.reserve.length && !Object.values(g.used).some(Boolean) &&
+      !g.cleared && !g.tray.length && !g.reserve.length && !Object.values(g.used || {}).some(Boolean) &&
       g.tiles.every(tile=>tile.loc==="board")) {
       // Refresh only unopened legacy boards. Keep their daily attempt, seed,
       // palette and collection. Any played or assisted board resumes exactly.
@@ -807,13 +828,9 @@ dialog{border:0;padding:0;border-radius:34px;max-width:min(calc(100vw - 36px),38
   }
   function award(g) {
     if (g.status !== "won" || g.reward) return;
-    const unowned = D.frogs.filter(f => !profile.unlocked.includes(f.id));
-    const pool = unowned.length ? unowned : D.frogs;
-    const choose = E.random(g.seed+":prize:"+profile.wins);
-    const first = profile.wins === 0 && unowned.some(f => f.id === D.hero[0]);
-    const got = first ? frog(D.hero[0]) : pool[Math.floor(choose()*pool.length)];
-    g.reward = {id:got.id,fresh:unowned.length > 0,presented:false};
-    if (unowned.length) profile.unlocked.push(got.id);
+    const reward=E.drawReward(D.frogs,profile.unlocked);
+    g.reward={...reward,presented:false};
+    if (reward.fresh) profile.unlocked.push(reward.id);
     profile.wins++;
     if (mode === "story") profile.highest = Math.max(profile.highest,g.level+1);
   }
@@ -828,10 +845,11 @@ dialog{border:0;padding:0;border-radius:34px;max-width:min(calc(100vw - 36px),38
     const ready={move:g.tray.length>=3,undo:!!g.last,shuffle:E.canShuffle(g)};
     const waiting={move:"槽中满三张后可用",undo:"取一张牌后可用",shuffle:"棋盘上至少要有两种图案"};
     for (const button of app.querySelectorAll(".tool")) {
-      const key=button.dataset.action, state=g.used[key]?"used":ready[key]?"ready":"waiting";
-      button.dataset.state=state; button.disabled=state!=="ready";
-      button.querySelector(".tool-count").textContent=state==="used"?"已用":"1";
-      const detail=state==="used"?"本局已用":state==="waiting"?waiting[key]:"剩余一次，"+toolDescriptions[key];
+      const key=button.dataset.action, remaining=E.toolRemaining(g,key);
+      const state=remaining===0?"used":ready[key]?"ready":"waiting";
+      button.dataset.state=state; button.disabled=state!=="ready" || usingTool===key;
+      button.querySelector(".tool-count").textContent=String(remaining);
+      const detail="剩余 "+remaining+" 次，"+(state==="used"?"本局已用完":state==="waiting"?waiting[key]:toolDescriptions[key]);
       button.setAttribute("aria-label",toolLabels[key]+"，"+detail); button.title=detail;
     }
   }
@@ -847,7 +865,7 @@ dialog{border:0;padding:0;border-radius:34px;max-width:min(calc(100vw - 36px),38
     }).join("");
     const slots = Array.from({length:7},(_,i) => '<div data-slot="'+i+'" class="slot"></div>').join("");
     const tools = Object.entries(toolLabels).map(([key,label]) =>
-      '<button class="tool" data-action="'+key+'"><svg class="tool-picture" viewBox="0 0 44 36" aria-hidden="true">'+toolPictures[key]+'</svg><span class="tool-name">'+label+'</span><i class="tool-count" aria-hidden="true">1</i></button>').join("");
+      '<button class="tool" data-action="'+key+'"><svg class="tool-picture" viewBox="0 0 44 36" aria-hidden="true">'+toolPictures[key]+'</svg><span class="tool-name">'+label+'</span><i class="tool-count" aria-hidden="true"></i></button>').join("");
     const reserve = g.reserve.length ? '<span>备用区</span>'+g.reserve.map(id => '<button class="reserve-card" data-reserve-id="'+id+'" aria-label="取回'+esc(frog(kind(g,id)).name)+'">'+image(kind(g,id))+'</button>').join("") : "";
     const hint = easy ? "点三张一样的亮牌，把奶蛙接回家。" : "先拿亮牌，露出底下的奶蛙。";
     app.innerHTML = '<section class="play-wrap"><div class="play-head"><div><p class="level-label">'+(daily?'每日池塘 · '+g.day:'第 '+String(g.level).padStart(2,"0")+' 关')+'</p><h1>'+(daily?'今日荷塘':stageName(g.level))+'</h1></div>'+btn("menu","本局","secondary","pond")+'</div>'+
@@ -918,9 +936,10 @@ dialog{border:0;padding:0;border-radius:34px;max-width:min(calc(100vw - 36px),38
     }
   }
   const pending = [], motions = new Map();
-  let visualOrder = [], matching = false, usingTool=false, drainingInputs=false;
+  let visualOrder = [], matching = false, usingTool=null, drainingInputs=false;
   const delayedInputs=[];
   function deferInput(kind,value) {
+    if (kind==="action" && value===usingTool) return;
     if (!delayedInputs.some(input=>input.kind===kind && input.value===value)) delayedInputs.push({kind,value});
   }
   function drainInputs() {
@@ -1293,7 +1312,7 @@ dialog{border:0;padding:0;border-radius:34px;max-width:min(calc(100vw - 36px),38
     if (stopDeal) stopDeal();
     const g=game(), origins=key==="shuffle"?null:toolSources(g,key);
     if (!E.tool(g,key)) return;
-    usingTool=true;busy=true;
+    usingTool=key;busy=true;
     sound.play("tap"); closeDialog(); persist();
     try {
       if (key==="shuffle") {
@@ -1310,7 +1329,7 @@ dialog{border:0;padding:0;border-radius:34px;max-width:min(calc(100vw - 36px),38
       }
       document.getElementById("toast").textContent={move:"三张已移到备用区，可以点回",undo:"已还原上一次取牌",shuffle:"整叠牌已重新洗好"}[key];
     } finally {
-      usingTool=false;
+      usingTool=null;updateTools(g);
       finishIfIdle();
     }
   }
@@ -1328,7 +1347,7 @@ dialog{border:0;padding:0;border-radius:34px;max-width:min(calc(100vw - 36px),38
         if (!reduced()) settleReward(dialog.querySelector(".reward-folio"));
       }
     } else {
-      const rescue = !g.used.move && g.tray.length>=3 ? btn("move","移出三张，继续","primary","move") : !g.used.undo && g.last ? btn("undo","撤回一步，继续","primary","undo") : "";
+      const rescue = E.toolRemaining(g,"move")>0 && g.tray.length>=3 ? btn("move","移出三张，继续","primary","move") : E.toolRemaining(g,"undo")>0 && g.last ? btn("undo","撤回一步，继续","primary","undo") : "";
       modal("lost",'<h2>槽里挤满啦</h2><p>七格都占满了，还差一组三张。</p><div class="dialog-actions">'+rescue+btn("restart","重新开局",rescue?"secondary":"primary","play")+btn("home","回到池塘")+'</div>',false);
     }
   }
@@ -1350,7 +1369,7 @@ dialog{border:0;padding:0;border-radius:34px;max-width:min(calc(100vw - 36px),38
     enter("book");
     const rank=id=>id===rewardId?2:Number(profile.unlocked.includes(id));
     const list = D.frogs.slice().sort((a,b) => rank(b.id)-rank(a.id));
-    app.innerHTML = '<section class="book-wrap"><div class="book-head"><div><h1>奶蛙图鉴</h1><p>已收录 '+profile.unlocked.length+' / '+list.length+' 种 · 每次通关收一只</p></div>'+btn("book-back","返回","secondary","back")+'</div><div class="book-grid">'+list.map(f => {
+    app.innerHTML = '<section class="book-wrap"><div class="book-head"><div><h1>奶蛙图鉴</h1><p>已收录 '+profile.unlocked.length+' / '+list.length+' 种 · 通关随机收一只，优先未收录</p></div>'+btn("book-back","返回","secondary","back")+'</div><div class="book-grid">'+list.map(f => {
       if (profile.unlocked.includes(f.id)) return '<button class="book-card" data-frog="'+esc(f.id)+'">'+image(f.id)+'<span>'+esc(f.name)+'</span></button>';
       return '<div class="book-card locked"><div class="placeholder">'+icon("lock")+'</div><span>待发现</span></div>';
     }).join("")+'</div></section>';
@@ -1360,7 +1379,7 @@ dialog{border:0;padding:0;border-radius:34px;max-width:min(calc(100vw - 36px),38
     }
   }
   function help() {
-    modal("help",'<h2>怎么玩</h2><ol class="howto"><li>点亮着的奶蛙牌。拿走上层，底下的牌就会露出来。</li><li>三张同款自动消除。槽里只有七格，装满就会卡住。</li><li>移出、撤回、洗牌每局各一次。洗牌会打乱整叠，槽里和备用区的牌留在原处。</li></ol><div class="dialog-actions">'+btn("close","知道啦","primary")+'</div>'+btn("credits","制作与来源","mini-foot"));
+    modal("help",'<h2>怎么玩</h2><ol class="howto"><li>点亮着的奶蛙牌。拿走上层，底下的牌就会露出来。</li><li>三张同款自动消除。槽里只有七格，装满就会卡住。</li><li>移出、撤回、洗牌每局各有两次。洗牌会打乱整叠，槽里和备用区的牌留在原处。</li><li>每日池塘单独计进度，只有闯关模式会解锁下一关。</li></ol><div class="dialog-actions">'+btn("close","知道啦","primary")+'</div>'+btn("credits","制作与来源","mini-foot"));
   }
   function credits() {
     const cr = D.credits;
